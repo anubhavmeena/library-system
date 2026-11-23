@@ -1,4 +1,5 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import api from '../../services/api'
 import toast from 'react-hot-toast'
@@ -20,6 +21,29 @@ export default function AdminImportPage() {
     const [form,        setForm]        = useState(EMPTY_FORM)
     const [submitting,  setSubmitting]  = useState(false)
     const [formError,   setFormError]   = useState(null)
+
+    // Live duplicate check on the mobile number: the add endpoints are
+    // find-or-create by mobile, so a reused number silently matches (and
+    // re-photos) the existing student instead of adding a new one.
+    // { state: 'idle' | 'checking' | 'available' | 'taken' | 'error', student? }
+    const [phoneCheck, setPhoneCheck] = useState({ state: 'idle' })
+
+    useEffect(() => {
+        const phone = form.phone
+        if (phone.length !== 10) { setPhoneCheck({ state: 'idle' }); return }
+        setPhoneCheck({ state: 'checking' })
+        let cancelled = false
+        const timer = setTimeout(() => {
+            api.get('/admin/students', { params: { page: 0, size: 10, search: phone } })
+                .then(r => {
+                    if (cancelled) return
+                    const match = (r.data.data?.students || []).find(s => s.mobile === phone)
+                    setPhoneCheck(match ? { state: 'taken', student: match } : { state: 'available' })
+                })
+                .catch(() => { if (!cancelled) setPhoneCheck({ state: 'error' }) })
+        }, 300)
+        return () => { cancelled = true; clearTimeout(timer) }
+    }, [form.phone])
 
     const [photo,         setPhoto]        = useState(null)  // cropped Blob
     const [photoPreview,  setPhotoPreview] = useState(null)  // object URL
@@ -155,6 +179,28 @@ export default function AdminImportPage() {
                                 maxLength={10}
                                 required
                             />
+                            {phoneCheck.state === 'checking' && (
+                                <p className="mt-1 text-xs text-primary-400">{t('adminImport.manual.phoneChecking')}</p>
+                            )}
+                            {phoneCheck.state === 'available' && (
+                                <p className="mt-1 text-xs text-emerald-400 flex items-center gap-1">
+                                    <span aria-hidden="true">✓</span> {t('adminImport.manual.phoneAvailable')}
+                                </p>
+                            )}
+                            {phoneCheck.state === 'taken' && (
+                                <p className="mt-1 text-xs text-red-400 flex items-center gap-1 flex-wrap">
+                                    <span aria-hidden="true">✕</span> {t('adminImport.manual.phoneTaken')}{' '}
+                                    <Link
+                                        to={`/admin/students/${phoneCheck.student.id}`}
+                                        className="underline font-medium hover:text-red-300"
+                                    >
+                                        {phoneCheck.student.name}
+                                    </Link>
+                                </p>
+                            )}
+                            {phoneCheck.state === 'error' && (
+                                <p className="mt-1 text-xs text-amber-400">{t('adminImport.manual.phoneCheckFailed')}</p>
+                            )}
                         </div>
                     </div>
 
@@ -197,7 +243,7 @@ export default function AdminImportPage() {
 
                     <button
                         type="submit"
-                        disabled={submitting}
+                        disabled={submitting || phoneCheck.state === 'taken' || phoneCheck.state === 'checking'}
                         className="btn-primary py-2 px-6 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                         {submitting ? t('adminImport.manual.submitting') : t('adminImport.manual.submit')}

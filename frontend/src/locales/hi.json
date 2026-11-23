@@ -1047,6 +1047,10 @@
       "success": "छात्र सफलतापूर्वक जोड़ा गया",
       "namePlaceholder": "जैसे राहुल शर्मा",
       "phonePlaceholder": "10 अंकों का मोबाइल नंबर",
+      "phoneChecking": "जाँच हो रही है…",
+      "phoneAvailable": "नया नंबर — अभी पंजीकृत नहीं है",
+      "phoneTaken": "पहले से उपयोग में:",
+      "phoneCheckFailed": "इस नंबर की जाँच नहीं हो सकी",
       "feesPlaceholder": "जैसे 1500",
       "seatPlaceholder": "जैसे B14",
       "photo": {
