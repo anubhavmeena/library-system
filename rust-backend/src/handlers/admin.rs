@@ -426,6 +426,39 @@ pub async fn update_membership_plan(
     Ok(ApiResponse::success("Membership updated", membership))
 }
 
+pub async fn preview_plan_change(
+    State(state): State<Arc<AppState>>,
+    _admin: AdminUser,
+    Path(membership_id): Path<Uuid>,
+    Json(req): Json<ChangePlanRequest>,
+) -> crate::error::Result<impl axum::response::IntoResponse> {
+    let preview = svc::preview_plan_change(&state, membership_id, &req).await?;
+    Ok(ApiResponse::success("Preview", preview))
+}
+
+pub async fn change_membership_plan(
+    State(state): State<Arc<AppState>>,
+    admin: AdminUser,
+    Path(membership_id): Path<Uuid>,
+    Json(req): Json<ChangePlanRequest>,
+) -> crate::error::Result<impl axum::response::IntoResponse> {
+    let label = alog::membership_label(&state, membership_id).await;
+    let r = svc::change_membership_plan(&state, membership_id, &req, &admin.0.name).await?;
+    let mut desc = format!(
+        "Changed plan for {label}: {} ({}) seat {} till {} → {} ({}) seat {} till {}",
+        r.old_plan_name, r.old_shift.as_deref().unwrap_or("-"), r.current_seat.as_deref().unwrap_or("-"), r.old_end_date,
+        r.new_plan_name, r.new_shift, r.new_seat.as_deref().unwrap_or("-"), r.new_end_date,
+    );
+    if r.extra_pending > rust_decimal::Decimal::ZERO {
+        desc.push_str(&format!(", +Rs.{} pending", r.extra_pending));
+    }
+    if let (Some(o), Some(n)) = (r.old_dues, r.new_dues) {
+        desc.push_str(&format!(", dues Rs.{o} → Rs.{n}"));
+    }
+    alog::log_activity(&state, &admin.0, "CHANGE_PLAN", "membership", Some(membership_id.to_string()), desc).await;
+    Ok(ApiResponse::success("Plan changed", r))
+}
+
 // ── Feedback ──────────────────────────────────────────────────────────────────
 
 pub async fn list_feedback(
@@ -1924,5 +1957,228 @@ mod integration_tests {
         let (_id2, token2) = create_test_user(&state, "STUDENT", "Not Admin Activity Log").await;
         let resp = router.clone().oneshot(get_request("/api/admin/activity-logs", Some(&token2))).await.unwrap();
         assert_eq!(resp.status(), 403);
+    }
+
+    // ── Change plan / shift ──────────────────────────────────────────────
+
+    /// Cash membership helper for the change-plan tests → (membership_id, end_date).
+    #[allow(clippy::too_many_arguments)]
+    async fn cash_membership(
+        router: &axum::Router, admin: &str, user_id: uuid::Uuid, plan_id: uuid::Uuid,
+        price: rust_decimal::Decimal, shift: &str, seat: &str, start: chrono::NaiveDate,
+    ) -> (String, chrono::NaiveDate) {
+        let resp = router.clone().oneshot(json_request(
+            "POST", "/api/admin/memberships/cash", Some(admin),
+            json!({ "studentId": user_id, "planId": plan_id, "shift": shift, "seatNumber": seat, "startDate": start, "paidAmount": price, "pendingAmount": "0", "paymentMode": "CASH" }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = body_json(resp).await;
+        (
+            body["data"]["membership_id"].as_str().unwrap().to_string(),
+            body["data"]["end_date"].as_str().unwrap().parse().unwrap(),
+        )
+    }
+
+    async fn active_bookings(state: &crate::app_state::AppState, membership_id: &str) -> Vec<(String, chrono::NaiveDate, chrono::NaiveDate)> {
+        sqlx::query_as("SELECT shift, booking_date, end_date FROM seat_bookings WHERE membership_id = $1::uuid AND status = 'ACTIVE' ORDER BY booking_date")
+            .bind(membership_id).fetch_all(&state.db).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn change_plan_downgrade_full_to_morning_extends_and_frees_evening() {
+        let state = test_state().await;
+        let router = test_router(state.clone());
+        let admin = admin_token(&state).await;
+        let (full_id, full_price, full_days) = plan_by_name(&state, "Full Day").await;
+        let (morning_id, m_price, m_days) = plan_by_name(&state, "Morning 30 Days").await;
+        let (user_id, _t) = create_test_user(&state, "STUDENT", "Change Plan Downgrade").await;
+        let today = chrono::Local::now().date_naive();
+        let start = today - Duration::days(10);
+        let seat = free_seat_on(&state, "FULL_DAY", start).await;
+        let (mid, old_end) = cash_membership(&router, &admin, user_id, full_id, full_price, "FULL_DAY", &seat, start).await;
+
+        let (exp_end, exp_days, _) = crate::services::admin::plan_change_maths(today, old_end, full_price, full_days, m_price, m_days);
+
+        let resp = router.clone().oneshot(json_request(
+            "POST", &format!("/api/admin/memberships/{mid}/change-plan/preview"), Some(&admin),
+            json!({ "planId": morning_id, "shift": "MORNING" }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = body_json(resp).await;
+        assert_eq!(body["data"]["currentSeatFree"], true);
+        assert_eq!(body["data"]["extraDays"], exp_days);
+
+        let resp = router.clone().oneshot(json_request(
+            "POST", &format!("/api/admin/memberships/{mid}/change-plan"), Some(&admin),
+            json!({ "planId": morning_id, "shift": "MORNING" }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let (shift, end, plan): (String, chrono::NaiveDate, uuid::Uuid) =
+            sqlx::query_as("SELECT shift, end_date, plan_id FROM memberships WHERE id = $1::uuid")
+                .bind(&mid).fetch_one(&state.db).await.unwrap();
+        assert_eq!((shift.as_str(), end, plan), ("MORNING", exp_end, morning_id));
+        assert!(exp_end > old_end, "downgrade should extend the end date");
+
+        // Old FULL_DAY row released as of yesterday; new MORNING row from today.
+        let active = active_bookings(&state, &mid).await;
+        assert_eq!(active, vec![("MORNING".to_string(), today, exp_end)]);
+        let (released_end,): (chrono::NaiveDate,) = sqlx::query_as(
+            "SELECT end_date FROM seat_bookings WHERE membership_id = $1::uuid AND shift = 'FULL_DAY' AND status = 'RELEASED'",
+        ).bind(&mid).fetch_one(&state.db).await.unwrap();
+        assert_eq!(released_end, today - Duration::days(1));
+
+        // Evening half of the same seat is bookable for someone else now.
+        let (other, _t) = create_test_user(&state, "STUDENT", "Change Plan Evening Taker").await;
+        let (evening_id, e_price, _) = plan_by_name(&state, "Evening 30 Days").await;
+        let resp = router.clone().oneshot(json_request(
+            "POST", "/api/admin/memberships/cash", Some(&admin),
+            json!({ "studentId": other, "planId": evening_id, "shift": "EVENING", "seatNumber": seat, "startDate": today, "paidAmount": e_price, "pendingAmount": "0", "paymentMode": "CASH" }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn change_plan_upgrade_adds_pending_and_handles_seat_clash() {
+        let state = test_state().await;
+        let router = test_router(state.clone());
+        let admin = admin_token(&state).await;
+        let (full_id, full_price, full_days) = plan_by_name(&state, "Full Day").await;
+        let (morning_id, m_price, m_days) = plan_by_name(&state, "Morning 30 Days").await;
+        let (evening_id, e_price, _) = plan_by_name(&state, "Evening 30 Days").await;
+        let today = chrono::Local::now().date_naive();
+        let start = today - Duration::days(5);
+        let seat = free_seat_on(&state, "FULL_DAY", start).await;
+
+        let (user_id, _t) = create_test_user(&state, "STUDENT", "Change Plan Upgrade").await;
+        let (mid, old_end) = cash_membership(&router, &admin, user_id, morning_id, m_price, "MORNING", &seat, start).await;
+        // Someone else holds the evening half.
+        let (other, _t) = create_test_user(&state, "STUDENT", "Change Plan Evening Holder").await;
+        cash_membership(&router, &admin, other, evening_id, e_price, "EVENING", &seat, start).await;
+
+        let resp = router.clone().oneshot(json_request(
+            "POST", &format!("/api/admin/memberships/{mid}/change-plan/preview"), Some(&admin),
+            json!({ "planId": full_id }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = body_json(resp).await;
+        assert_eq!(body["data"]["currentSeatFree"], false);
+        let free: Vec<String> = serde_json::from_value(body["data"]["freeSeats"].clone()).unwrap();
+        assert!(!free.contains(&seat));
+        assert!(!free.is_empty());
+
+        // Without picking a seat → 409.
+        let resp = router.clone().oneshot(json_request(
+            "POST", &format!("/api/admin/memberships/{mid}/change-plan"), Some(&admin),
+            json!({ "planId": full_id }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 409);
+
+        let new_seat = free_seat_for_range(&state, "FULL_DAY", today, old_end).await;
+        let resp = router.clone().oneshot(json_request(
+            "POST", &format!("/api/admin/memberships/{mid}/change-plan"), Some(&admin),
+            json!({ "planId": full_id, "seatNumber": new_seat }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let (_, _, exp_pending) = crate::services::admin::plan_change_maths(today, old_end, m_price, m_days, full_price, full_days);
+        let (shift, end, seat_number): (String, chrono::NaiveDate, String) =
+            sqlx::query_as("SELECT shift, end_date, seat_number FROM memberships WHERE id = $1::uuid")
+                .bind(&mid).fetch_one(&state.db).await.unwrap();
+        assert_eq!((shift.as_str(), end, seat_number), ("FULL_DAY", old_end, new_seat.clone()));
+        let pending: rust_decimal::Decimal = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(pending_amount), 0) FROM payments WHERE membership_id = $1::uuid AND payment_gateway = 'ADJUSTMENT'",
+        ).bind(&mid).fetch_one(&state.db).await.unwrap();
+        assert_eq!(pending, exp_pending);
+        assert!(pending > rust_decimal::Decimal::ZERO);
+        assert_eq!(active_bookings(&state, &mid).await, vec![("FULL_DAY".to_string(), today, old_end)]);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn change_plan_morning_to_evening_same_rate_and_blocks() {
+        let state = test_state().await;
+        let router = test_router(state.clone());
+        let admin = admin_token(&state).await;
+        let (morning_id, m_price, _) = plan_by_name(&state, "Morning 30 Days").await;
+        let (evening_id, _, _) = plan_by_name(&state, "Evening 30 Days").await;
+        let today = chrono::Local::now().date_naive();
+        let seat = free_seat_today(&state, "FULL_DAY").await;
+        let (user_id, _t) = create_test_user(&state, "STUDENT", "Change Plan Swap Shift").await;
+        let (mid, old_end) = cash_membership(&router, &admin, user_id, morning_id, m_price, "MORNING", &seat, today).await;
+
+        // No-op change rejected.
+        let resp = router.clone().oneshot(json_request(
+            "POST", &format!("/api/admin/memberships/{mid}/change-plan"), Some(&admin),
+            json!({ "planId": morning_id, "shift": "MORNING" }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 400);
+        // Half-day plan without a shift rejected.
+        let resp = router.clone().oneshot(json_request(
+            "POST", &format!("/api/admin/memberships/{mid}/change-plan"), Some(&admin),
+            json!({ "planId": evening_id }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 400);
+
+        let resp = router.clone().oneshot(json_request(
+            "POST", &format!("/api/admin/memberships/{mid}/change-plan"), Some(&admin),
+            json!({ "planId": evening_id, "shift": "EVENING" }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = body_json(resp).await;
+        assert_eq!(body["data"]["extraDays"], 0);
+        assert_eq!(body["data"]["extraPending"], "0");
+        // Started today → booking rewritten in place, no RELEASED row.
+        assert_eq!(active_bookings(&state, &mid).await, vec![("EVENING".to_string(), today, old_end)]);
+        let released: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM seat_bookings WHERE membership_id = $1::uuid AND status = 'RELEASED'")
+            .bind(&mid).fetch_one(&state.db).await.unwrap();
+        assert_eq!(released, 0);
+
+        // Released (EXPIRED) membership can't be changed.
+        let resp = router.clone().oneshot(json_request(
+            "PATCH", &format!("/api/admin/memberships/{mid}/release"), Some(&admin), json!({ "notifyStudent": false }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let resp = router.clone().oneshot(json_request(
+            "POST", &format!("/api/admin/memberships/{mid}/change-plan"), Some(&admin),
+            json!({ "planId": morning_id, "shift": "MORNING" }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn change_plan_grace_recalculates_dues_and_keeps_hold() {
+        let state = test_state().await;
+        let router = test_router(state.clone());
+        let admin = admin_token(&state).await;
+        let (full_id, full_price, _) = plan_by_name(&state, "Full Day").await;
+        let (morning_id, m_price, _) = plan_by_name(&state, "Morning 30 Days").await;
+        let today = chrono::Local::now().date_naive();
+        let seat = free_seat_today(&state, "FULL_DAY").await;
+        let (user_id, _t) = create_test_user(&state, "STUDENT", "Change Plan Grace").await;
+        let (mid, _) = cash_membership(&router, &admin, user_id, full_id, full_price, "FULL_DAY", &seat, today).await;
+
+        let resp = router.clone().oneshot(json_request(
+            "PATCH", &format!("/api/admin/memberships/{mid}/mark-grace"), Some(&admin), json!({}),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let resp = router.clone().oneshot(json_request(
+            "POST", &format!("/api/admin/memberships/{mid}/change-plan"), Some(&admin),
+            json!({ "planId": morning_id, "shift": "MORNING" }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let (status, shift, dues): (String, String, rust_decimal::Decimal) =
+            sqlx::query_as("SELECT status, shift, dues_amount FROM memberships WHERE id = $1::uuid")
+                .bind(&mid).fetch_one(&state.db).await.unwrap();
+        assert_eq!((status.as_str(), shift.as_str(), dues), ("GRACE", "MORNING", m_price));
+        let sentinel = chrono::NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
+        let active = active_bookings(&state, &mid).await;
+        assert_eq!(active.len(), 1);
+        assert_eq!((active[0].0.as_str(), active[0].2), ("MORNING", sentinel));
     }
 }

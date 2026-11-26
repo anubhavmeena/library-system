@@ -583,6 +583,7 @@
     "cash": "Cash",
     "online": "Online",
     "upiQr": "UPI (QR)",
+    "planAdjustment": "Plan Change",
     "view": "View",
     "changeSeat": "Change Seat",
     "changeSeatModal": {
@@ -669,7 +670,8 @@
         "GRACE_DUES_CLEARED": "Grace Dues Cleared",
         "MEMBERSHIP_GRACE": "Grace Period Notice",
         "SEAT_RELEASED": "Seat Released",
-        "PAYMENT_CLAIM": "Payment Claim Update"
+        "PAYMENT_CLAIM": "Payment Claim Update",
+        "PLAN_CHANGED": "Plan Changed"
       }
     },
     "toasts": {

@@ -198,6 +198,33 @@ Seat   : {seat}
 Amount : {amount}`,
     },
     {
+        key: 'PLAN_CHANGED',
+        label: 'Plan Changed',
+        description: 'Sent when an admin changes a student\'s plan or shift (Actions → Seat → Change Plan / Shift). A fresh ID card is also re-sent, since it shows the plan name.',
+        previewStudent: `🔄 Plan Changed
+
+Hi {name},
+
+Your library plan has been changed.
+
+Plan  : {plan}
+Shift : {shift}
+Seat  : {seat}
+Valid till: {date}
+
+Your remaining balance was carried over: +{days} days.
+— or —
+₹{amount} has been added to your pending fees for the upgrade.
+
+📚 Target Zone Library Team`,
+        previewAdmin: `Plan Changed
+Student: {name}
+{oldPlan} ({oldShift}) → {plan} ({shift})
+Seat: {seat}
+Valid till: {date}
+Pending added: ₹{amount}`,
+    },
+    {
         key: 'PAYMENT_RECEIPT',
         label: 'Payment Receipt',
         description: 'The receipt sent after any confirmed payment. Hindi only affects the emailed copy below — WhatsApp uses a separate, fixed, pre-approved document template that cannot take custom or translated text.',

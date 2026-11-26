@@ -75,7 +75,7 @@ pub async fn get_dashboard(state: &Arc<AppState>) -> crate::error::Result<Dashbo
     .await?;
 
     let payments_this_month: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM payments WHERE status = 'SUCCESS'
+        "SELECT COUNT(*) FROM payments WHERE status = 'SUCCESS' AND payment_gateway IS DISTINCT FROM 'ADJUSTMENT'
          AND DATE_TRUNC('month', created_at) = DATE_TRUNC('month', NOW())",
     )
     .fetch_one(&state.db)
@@ -157,7 +157,7 @@ const STUDENT_SELECT: &str = "
     LEFT JOIN membership_plans mp ON mp.id = m.plan_id
     LEFT JOIN LATERAL (
         SELECT payment_gateway FROM payments
-        WHERE membership_id = m.id AND status = 'SUCCESS'
+        WHERE membership_id = m.id AND status = 'SUCCESS' AND payment_gateway IS DISTINCT FROM 'ADJUSTMENT'
         ORDER BY created_at DESC LIMIT 1
     ) p ON true
     LEFT JOIN LATERAL (
@@ -1984,7 +1984,7 @@ pub async fn send_latest_receipt(state: &Arc<AppState>, user_id: Uuid, sent_by: 
     }
 
     let payment = sqlx::query_as::<_, crate::models::membership::Payment>(
-        "SELECT * FROM payments WHERE user_id = $1 AND status = 'SUCCESS' ORDER BY created_at DESC LIMIT 1",
+        "SELECT * FROM payments WHERE user_id = $1 AND status = 'SUCCESS' AND payment_gateway IS DISTINCT FROM 'ADJUSTMENT' ORDER BY created_at DESC LIMIT 1",
     )
     .bind(user_id)
     .fetch_optional(&state.db)
@@ -2735,6 +2735,541 @@ pub async fn update_membership_plan(
     Ok(after)
 }
 
+// ── Change plan / shift (immediate) ──────────────────────────────────────────
+
+/// Pro-rata outcome of switching plans on `effective_from` for an ACTIVE
+/// membership ending `old_end`. The value of the remaining days at the old
+/// plan's per-day rate (`price / duration_days`) is carried over:
+/// - cheaper per-day rate → the end date moves out (whole days, rounded down);
+/// - dearer per-day rate → end date unchanged, the shortfall (rounded to the
+///   whole rupee) becomes a pending fee;
+/// - same rate → nothing changes but the plan/shift.
+///
+/// Returns `(new_end, extra_days, extra_pending)`.
+pub(crate) fn plan_change_maths(
+    effective_from: NaiveDate,
+    old_end: NaiveDate,
+    old_price: Decimal,
+    old_days: i32,
+    new_price: Decimal,
+    new_days: i32,
+) -> (NaiveDate, i64, Decimal) {
+    let remaining = ((old_end - effective_from).num_days() + 1).max(0);
+    if remaining == 0 || old_days <= 0 || new_days <= 0 {
+        return (old_end, 0, Decimal::ZERO);
+    }
+    let rem = Decimal::from(remaining);
+    let old_cost = old_price * Decimal::from(new_days); // ∝ old per-day rate
+    let new_cost = new_price * Decimal::from(old_days); // ∝ new per-day rate
+
+    if new_cost < old_cost && new_price > Decimal::ZERO {
+        // new_remaining = floor(remaining × old_rate / new_rate)
+        let new_remaining = (rem * old_cost / new_cost).floor();
+        let new_remaining: i64 = new_remaining.try_into().unwrap_or(remaining);
+        let new_end = effective_from + chrono::Duration::days(new_remaining - 1);
+        (new_end, (new_end - old_end).num_days(), Decimal::ZERO)
+    } else if new_cost > old_cost {
+        let old_rate = old_price / Decimal::from(old_days);
+        let new_rate = new_price / Decimal::from(new_days);
+        let extra = (rem * (new_rate - old_rate)).round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+        (old_end, 0, extra.max(Decimal::ZERO))
+    } else {
+        (old_end, 0, Decimal::ZERO)
+    }
+}
+
+/// The resolved inputs of a plan change, shared by preview and apply.
+struct PlanChangeCtx {
+    membership: Membership,
+    new_plan: MembershipPlan,
+    preview: ChangePlanPreview,
+    /// Start of the new booking row (today, or the membership start if later).
+    effective_from: NaiveDate,
+    /// End of the new booking row: the new end date, or the GRACE sentinel /
+    /// whatever the held booking currently ends on.
+    booking_end: NaiveDate,
+    /// The membership's ACTIVE booking row, if it holds a seat.
+    booking: Option<(Uuid, NaiveDate, NaiveDate)>, // (id, booking_date, end_date)
+    /// Seat to move to when the current one isn't free (validated).
+    target_seat: Option<crate::models::seat::Seat>,
+}
+
+/// Count ACTIVE bookings on `seat_id` that would clash with holding `shift`
+/// over `[from, to]`, ignoring this membership's own bookings.
+async fn seat_clashes<'e, E: sqlx::PgExecutor<'e>>(
+    exec: E,
+    seat_id: Uuid,
+    membership_id: Uuid,
+    shift: &str,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> crate::error::Result<bool> {
+    let n: i64 = sqlx::query_scalar(
+        r#"SELECT COUNT(*) FROM seat_bookings
+         WHERE seat_id = $1
+           AND status = 'ACTIVE'
+           AND membership_id != $2
+           AND booking_date <= $4
+           AND end_date >= $3
+           AND (shift = $5 OR shift = 'FULL_DAY' OR $5::text = 'FULL_DAY')"#,
+    )
+    .bind(seat_id)
+    .bind(membership_id)
+    .bind(from)
+    .bind(to)
+    .bind(shift)
+    .fetch_one(exec)
+    .await?;
+    Ok(n > 0)
+}
+
+async fn build_plan_change(
+    state: &Arc<AppState>,
+    membership_id: Uuid,
+    req: &ChangePlanRequest,
+) -> crate::error::Result<PlanChangeCtx> {
+    let membership = sqlx::query_as::<_, Membership>("SELECT * FROM memberships WHERE id = $1")
+        .bind(membership_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Membership not found".into()))?;
+
+    if membership.status != "ACTIVE" && membership.status != "GRACE" {
+        return Err(AppError::BadRequest(
+            "Plan can only be changed for an ACTIVE or GRACE membership".into(),
+        ));
+    }
+
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memberships WHERE user_id = $1 AND status = 'QUEUED'",
+    )
+    .bind(membership.user_id)
+    .fetch_one(&state.db)
+    .await?;
+    if queued > 0 {
+        return Err(AppError::Conflict(
+            "Student already has a queued renewal (booked on the current plan/shift) — cancel or let it start before changing the plan".into(),
+        ));
+    }
+
+    let old_plan = sqlx::query_as::<_, MembershipPlan>("SELECT * FROM membership_plans WHERE id = $1")
+        .bind(membership.plan_id)
+        .fetch_one(&state.db)
+        .await?;
+    let new_plan = sqlx::query_as::<_, MembershipPlan>(
+        "SELECT * FROM membership_plans WHERE id = $1 AND is_active = true",
+    )
+    .bind(req.plan_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Plan not found or inactive".into()))?;
+
+    let new_shift = if new_plan.plan_type == "FULL_DAY" {
+        "FULL_DAY".to_string()
+    } else {
+        match req.shift.as_deref() {
+            Some(s @ ("MORNING" | "EVENING")) => s.to_string(),
+            _ => return Err(AppError::BadRequest("Choose MORNING or EVENING for a half-day plan".into())),
+        }
+    };
+
+    let old_shift = membership.shift.clone();
+    if new_plan.id == membership.plan_id && old_shift.as_deref() == Some(new_shift.as_str()) {
+        return Err(AppError::BadRequest("Student is already on this plan and shift".into()));
+    }
+
+    let today = chrono::Local::now().date_naive();
+    let effective_from = today.max(membership.start_date);
+    let is_grace = membership.status == "GRACE";
+
+    let (new_end, extra_days, extra_pending, old_dues, new_dues) = if is_grace {
+        (membership.end_date, 0, Decimal::ZERO, membership.dues_amount, Some(new_plan.price))
+    } else {
+        let (e, d, p) = plan_change_maths(
+            effective_from, membership.end_date,
+            old_plan.price, old_plan.duration_days, new_plan.price, new_plan.duration_days,
+        );
+        (e, d, p, None, None)
+    };
+
+    let booking: Option<(Uuid, NaiveDate, NaiveDate)> = sqlx::query_as(
+        "SELECT id, booking_date, end_date FROM seat_bookings
+         WHERE membership_id = $1 AND status = 'ACTIVE'
+         ORDER BY booking_date DESC LIMIT 1",
+    )
+    .bind(membership.id)
+    .fetch_optional(&state.db)
+    .await?;
+    // A held booking that already ended (GRACE without a sentinel hold) holds
+    // nothing from today on, so there's no seat to re-shift.
+    let booking = booking.filter(|(_, _, end)| *end >= effective_from);
+
+    let booking_end = match (is_grace, booking) {
+        (true, Some((_, _, end))) => end, // keep the GRACE hold (usually the sentinel)
+        _ => new_end,
+    };
+
+    let (current_seat_free, free_seats) = match (membership.seat_id, booking) {
+        (Some(seat_id), Some(_)) => {
+            let clash = seat_clashes(&state.db, seat_id, membership.id, &new_shift, effective_from, booking_end).await?;
+            let free = if clash {
+                sqlx::query_scalar::<_, String>(
+                    r#"SELECT s.seat_number FROM seats s
+                     WHERE s.is_active = true
+                       AND NOT EXISTS (
+                         SELECT 1 FROM seat_bookings sb
+                          WHERE sb.seat_id = s.id
+                            AND sb.status = 'ACTIVE'
+                            AND sb.membership_id != $1
+                            AND sb.booking_date <= $3
+                            AND sb.end_date >= $2
+                            AND (sb.shift = $4 OR sb.shift = 'FULL_DAY' OR $4::text = 'FULL_DAY'))
+                     ORDER BY s.row_label, s.seat_index"#,
+                )
+                .bind(membership.id)
+                .bind(effective_from)
+                .bind(booking_end)
+                .bind(&new_shift)
+                .fetch_all(&state.db)
+                .await?
+            } else {
+                Vec::new()
+            };
+            (!clash, free)
+        }
+        _ => (true, Vec::new()),
+    };
+
+    let mut target_seat = None;
+    let has_seat = membership.seat_id.is_some() && booking.is_some();
+    if has_seat && !current_seat_free {
+        if let Some(sn) = req.seat_number.as_deref().filter(|s| !s.trim().is_empty()) {
+            let seat = sqlx::query_as::<_, crate::models::seat::Seat>(
+                "SELECT * FROM seats WHERE seat_number = $1 AND is_active = true",
+            )
+            .bind(sn)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("Seat {sn} not found")))?;
+            if seat_clashes(&state.db, seat.id, membership.id, &new_shift, effective_from, booking_end).await? {
+                return Err(AppError::Conflict(format!(
+                    "Seat {sn} is already booked for this shift during the period"
+                )));
+            }
+            target_seat = Some(seat);
+        }
+    }
+
+    let new_seat = match &target_seat {
+        Some(s) => Some(s.seat_number.clone()),
+        None if current_seat_free => membership.seat_number.clone(),
+        None => None,
+    };
+
+    let preview = ChangePlanPreview {
+        membership_id: membership.id,
+        status: membership.status.clone(),
+        old_plan_id: old_plan.id,
+        old_plan_name: old_plan.name.clone(),
+        new_plan_id: new_plan.id,
+        new_plan_name: new_plan.name.clone(),
+        old_shift,
+        new_shift,
+        current_seat: membership.seat_number.clone(),
+        current_seat_free,
+        new_seat,
+        old_end_date: membership.end_date,
+        new_end_date: new_end,
+        extra_days,
+        extra_pending,
+        old_dues,
+        new_dues,
+        free_seats,
+    };
+
+    Ok(PlanChangeCtx { membership, new_plan, preview, effective_from, booking_end, booking, target_seat })
+}
+
+pub async fn preview_plan_change(
+    state: &Arc<AppState>,
+    membership_id: Uuid,
+    req: &ChangePlanRequest,
+) -> crate::error::Result<ChangePlanPreview> {
+    Ok(build_plan_change(state, membership_id, req).await?.preview)
+}
+
+/// Switches an ACTIVE/GRACE membership to another plan and/or shift,
+/// effective today. Seat booking is split (old row released yesterday, new
+/// row from today) so the seat history and map stay accurate; see
+/// `plan_change_maths` for how the remaining value is carried over. GRACE
+/// dues are reset to the new plan's price. Notifies the student and re-sends
+/// the ID card afterwards (best-effort).
+pub async fn change_membership_plan(
+    state: &Arc<AppState>,
+    membership_id: Uuid,
+    req: &ChangePlanRequest,
+    admin_name: &str,
+) -> crate::error::Result<ChangePlanPreview> {
+    let ctx = build_plan_change(state, membership_id, req).await?;
+    let PlanChangeCtx { membership, new_plan, preview, effective_from, booking_end, booking, target_seat } = ctx;
+
+    let has_seat = membership.seat_id.is_some() && booking.is_some();
+    if has_seat && !preview.current_seat_free && target_seat.is_none() {
+        return Err(AppError::Conflict(format!(
+            "Seat {} is taken for the {} shift — pick another seat",
+            membership.seat_number.as_deref().unwrap_or("?"),
+            preview.new_shift
+        )));
+    }
+
+    let mut tx = state.db.begin().await.map_err(AppError::Database)?;
+
+    // Re-read under lock so a concurrent admin action can't interleave.
+    let locked = sqlx::query_as::<_, Membership>("SELECT * FROM memberships WHERE id = $1 FOR UPDATE")
+        .bind(membership_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if locked.status != membership.status
+        || locked.plan_id != membership.plan_id
+        || locked.shift != membership.shift
+        || locked.end_date != membership.end_date
+        || locked.seat_id != membership.seat_id
+    {
+        return Err(AppError::Conflict("Membership changed meanwhile — please refresh and retry".into()));
+    }
+
+    let (seat_id, seat_number) = match &target_seat {
+        Some(s) => (Some(s.id), Some(s.seat_number.clone())),
+        None => (membership.seat_id, membership.seat_number.clone()),
+    };
+
+    if let (Some(sid), Some((booking_id, booking_date, _))) = (seat_id, booking) {
+        // Re-check inside the transaction.
+        if seat_clashes(&mut *tx, sid, membership.id, &preview.new_shift, effective_from, booking_end).await? {
+            return Err(AppError::Conflict(format!(
+                "Seat {} was just booked by someone else for this shift — please retry",
+                seat_number.as_deref().unwrap_or("?")
+            )));
+        }
+
+        if booking_date >= effective_from {
+            // Booking hasn't started yet (or starts today): rewrite in place.
+            sqlx::query("UPDATE seat_bookings SET seat_id = $2, shift = $3, end_date = $4 WHERE id = $1")
+                .bind(booking_id)
+                .bind(sid)
+                .bind(&preview.new_shift)
+                .bind(booking_end)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            // Old row ends yesterday so the freed half is bookable from today.
+            sqlx::query(
+                "UPDATE seat_bookings SET status = 'RELEASED', end_date = $2 WHERE id = $1",
+            )
+            .bind(booking_id)
+            .bind(effective_from - chrono::Duration::days(1))
+            .execute(&mut *tx)
+            .await?;
+
+            let rows = sqlx::query(
+                "INSERT INTO seat_bookings (seat_id, user_id, membership_id, shift, booking_date, end_date)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (seat_id, shift, booking_date) DO UPDATE SET
+                     status = 'ACTIVE', user_id = EXCLUDED.user_id,
+                     membership_id = EXCLUDED.membership_id, end_date = EXCLUDED.end_date
+                 WHERE seat_bookings.status != 'ACTIVE'",
+            )
+            .bind(sid)
+            .bind(membership.user_id)
+            .bind(membership.id)
+            .bind(&preview.new_shift)
+            .bind(effective_from)
+            .bind(booking_end)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if rows == 0 {
+                return Err(AppError::Conflict(format!(
+                    "Seat {} was just booked by someone else for this shift — please retry",
+                    seat_number.as_deref().unwrap_or("?")
+                )));
+            }
+        }
+    }
+
+    sqlx::query(
+        "UPDATE memberships
+            SET plan_id = $2, shift = $3, seat_id = $4, seat_number = $5, end_date = $6,
+                dues_amount = COALESCE($7, dues_amount)
+          WHERE id = $1",
+    )
+    .bind(membership.id)
+    .bind(new_plan.id)
+    .bind(&preview.new_shift)
+    .bind(seat_id)
+    .bind(&seat_number)
+    .bind(preview.new_end_date)
+    .bind(preview.new_dues)
+    .execute(&mut *tx)
+    .await?;
+
+    if preview.extra_pending > Decimal::ZERO {
+        sqlx::query(
+            "INSERT INTO payments (membership_id, user_id, amount, pending_amount, payment_gateway, invoice_id, status, period_start, period_end)
+             VALUES ($1, $2, 0, $3, 'ADJUSTMENT', $4, 'SUCCESS', $5, $6)",
+        )
+        .bind(membership.id)
+        .bind(membership.user_id)
+        .bind(preview.extra_pending)
+        .bind(ids::generate_invoice_id())
+        .bind(effective_from)
+        .bind(preview.new_end_date)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await.map_err(AppError::Database)?;
+
+    // Cache: both shifts, from today to the later real end date — never the
+    // GRACE sentinel (invalidate_seat_cache loops day by day).
+    let to = membership.end_date.max(preview.new_end_date).max(effective_from);
+    let mut shifts: Vec<&str> = vec![preview.new_shift.as_str()];
+    if let Some(s) = membership.shift.as_deref() { shifts.push(s); }
+    if shifts.iter().any(|s| *s != "FULL_DAY") { shifts.push("FULL_DAY"); }
+    shifts.sort_unstable();
+    shifts.dedup();
+    for s in shifts {
+        crate::services::seat::invalidate_seat_cache(state, s, effective_from, to).await;
+    }
+
+    notify_plan_changed(state, membership.user_id, &preview, admin_name).await;
+
+    Ok(ChangePlanPreview { new_seat: seat_number, ..preview })
+}
+
+fn shift_label(shift: &str) -> &'static str {
+    match shift {
+        "MORNING" => "Morning",
+        "EVENING" => "Evening",
+        _ => "Full Day",
+    }
+}
+
+async fn notify_plan_changed(state: &Arc<AppState>, user_id: Uuid, p: &ChangePlanPreview, admin_name: &str) {
+    let Ok(user) = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(&state.db)
+        .await
+    else {
+        return;
+    };
+
+    let setting = settings::setting_for(state, "PLAN_CHANGED").await;
+    let seat = p.new_seat.as_deref().unwrap_or("\u{2014}");
+    if setting.send_to_student {
+        let mut msg = format!(
+            "\u{1F504} Plan Changed\n\nHi {},\n\nYour library plan has been changed.\n\nPlan  : {}\nShift : {}\nSeat  : {seat}\n",
+            user.name, p.new_plan_name, shift_label(&p.new_shift),
+        );
+        if p.status == "GRACE" {
+            if let Some(d) = p.new_dues { msg.push_str(&format!("Dues  : Rs.{d:.0}\n")); }
+        } else {
+            msg.push_str(&format!("Valid till: {}\n", p.new_end_date.format("%d %b %Y")));
+            if p.extra_days > 0 {
+                msg.push_str(&format!("\nYour remaining balance was carried over: +{} days.\n", p.extra_days));
+            }
+            if p.extra_pending > Decimal::ZERO {
+                msg.push_str(&format!("\nRs.{:.0} has been added to your pending fees for the upgrade.\n", p.extra_pending));
+            }
+        }
+        msg.push_str("\n\u{1F4DA} Target Zone Library Team");
+        let msg = settings::apply_hindi(&msg, &setting, true);
+        notification::send_direct_message(
+            state, &LogMeta::manual(user_id, nlog::PLAN_CHANGED, admin_name),
+            user.mobile.as_deref(), user.email.as_deref(), &msg,
+        ).await;
+    }
+    if setting.send_to_admin {
+        let admin_msg = format!(
+            "Plan Changed\nStudent: {}\n{} ({}) \u{2192} {} ({})\nSeat: {seat}\nValid till: {}{}",
+            user.name,
+            p.old_plan_name, p.old_shift.as_deref().map(shift_label).unwrap_or("\u{2014}"),
+            p.new_plan_name, shift_label(&p.new_shift),
+            p.new_end_date.format("%d %b %Y"),
+            if p.extra_pending > Decimal::ZERO { format!("\nPending added: Rs.{:.0}", p.extra_pending) } else { String::new() },
+        );
+        if !state.config.admin_whatsapp.is_empty() {
+            notification::send_whatsapp_to(state, &state.config.admin_whatsapp.clone(), &admin_msg).await;
+        }
+        notification::send_email_to(state, &state.config.admin_email.clone(), "Message from Target Zone", &admin_msg).await;
+    }
+
+    // The ID card shows the plan name, so re-issue it.
+    if let Err(e) = send_id_card(state, user_id, admin_name).await {
+        tracing::warn!("plan change: ID card re-send failed for {user_id}: {e:?}");
+    }
+}
+
+#[cfg(test)]
+mod plan_change_tests {
+    use super::plan_change_maths;
+    use chrono::NaiveDate;
+    use rust_decimal::Decimal;
+
+    fn d(s: &str) -> NaiveDate { s.parse().unwrap() }
+    fn dec(n: i64) -> Decimal { Decimal::from(n) }
+
+    #[test]
+    fn downgrade_extends_end_date() {
+        // 15 days left on ₹1800/30 Full; Half ₹1200/30 → 15 × 60 / 40 = 22.5 → 22 days.
+        let (end, extra, pend) = plan_change_maths(d("2026-11-16"), d("2026-11-30"), dec(1800), 30, dec(1200), 30);
+        assert_eq!(end, d("2026-12-07"));
+        assert_eq!(extra, 7);
+        assert_eq!(pend, Decimal::ZERO);
+    }
+
+    #[test]
+    fn upgrade_adds_pending() {
+        // 15 days × (60 − 40) = ₹300, end date unchanged.
+        let (end, extra, pend) = plan_change_maths(d("2026-11-16"), d("2026-11-30"), dec(1200), 30, dec(1800), 30);
+        assert_eq!(end, d("2026-11-30"));
+        assert_eq!(extra, 0);
+        assert_eq!(pend, dec(300));
+    }
+
+    #[test]
+    fn same_rate_changes_nothing() {
+        let (end, extra, pend) = plan_change_maths(d("2026-11-16"), d("2026-11-30"), dec(1200), 30, dec(1200), 30);
+        assert_eq!((end, extra, pend), (d("2026-11-30"), 0, Decimal::ZERO));
+    }
+
+    #[test]
+    fn rounds_pending_to_whole_rupee() {
+        // 7 days × (1800/30 − 1100/30) = 7 × 23.33 = 163.33 → 163
+        let (_, _, pend) = plan_change_maths(d("2026-11-24"), d("2026-11-30"), dec(1100), 30, dec(1800), 30);
+        assert_eq!(pend, dec(163));
+    }
+
+    #[test]
+    fn expired_or_last_day() {
+        // Already past end: nothing to carry.
+        let r = plan_change_maths(d("2026-12-05"), d("2026-11-30"), dec(1800), 30, dec(1200), 30);
+        assert_eq!(r, (d("2026-11-30"), 0, Decimal::ZERO));
+        // Last day: 1 × 60/40 = 1.5 → 1 day, no extension.
+        let r = plan_change_maths(d("2026-11-30"), d("2026-11-30"), dec(1800), 30, dec(1200), 30);
+        assert_eq!(r, (d("2026-11-30"), 0, Decimal::ZERO));
+    }
+
+    #[test]
+    fn different_durations_use_per_day_rate() {
+        // Full 90 days ₹4800 (53.33/day) → Half 30 ₹1200 (40/day), 30 days left:
+        // 30 × 53.33 / 40 = 40 days.
+        let (end, extra, _) = plan_change_maths(d("2026-11-01"), d("2026-11-30"), dec(4800), 90, dec(1200), 30);
+        assert_eq!(extra, 10);
+        assert_eq!(end, d("2026-12-10"));
+    }
+}
+
 // ── Grace / dues admin actions ───────────────────────────────────────────────
 
 /// Force-frees a seat from an ACTIVE (currently-paying) or GRACE membership —
@@ -2891,7 +3426,7 @@ pub async fn mark_membership_pending(
     // The replacement row keeps the voided row's period.
     let latest: Option<(String, Option<NaiveDate>, Option<NaiveDate>)> = sqlx::query_as(
         "DELETE FROM payments WHERE id = (
-            SELECT id FROM payments WHERE membership_id = $1 ORDER BY created_at DESC LIMIT 1
+            SELECT id FROM payments WHERE membership_id = $1 AND payment_gateway IS DISTINCT FROM 'ADJUSTMENT' ORDER BY created_at DESC LIMIT 1
          ) RETURNING payment_gateway, period_start, period_end",
     )
     .bind(membership_id)
@@ -2956,7 +3491,7 @@ pub async fn mark_membership_grace(state: &Arc<AppState>, membership_id: Uuid) -
     // The replacement row keeps the voided row's period.
     let latest: Option<(String, Option<NaiveDate>, Option<NaiveDate>)> = sqlx::query_as(
         "DELETE FROM payments WHERE id = (
-            SELECT id FROM payments WHERE membership_id = $1 ORDER BY created_at DESC LIMIT 1
+            SELECT id FROM payments WHERE membership_id = $1 AND payment_gateway IS DISTINCT FROM 'ADJUSTMENT' ORDER BY created_at DESC LIMIT 1
          ) RETURNING payment_gateway, period_start, period_end",
     )
     .bind(membership_id)
@@ -3221,7 +3756,7 @@ pub async fn get_revenue(
     .await?;
 
     let total_transactions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM payments WHERE status = 'SUCCESS'
+        "SELECT COUNT(*) FROM payments WHERE status = 'SUCCESS' AND payment_gateway IS DISTINCT FROM 'ADJUSTMENT'
          AND DATE(created_at) BETWEEN $1 AND $2",
     )
     .bind(from)
@@ -3282,7 +3817,7 @@ pub async fn get_payment_breakdown(
 ) -> crate::error::Result<Vec<PaymentBreakdownItem>> {
     sqlx::query_as::<_, PaymentBreakdownItem>(
         "SELECT payment_gateway AS gateway, SUM(amount) AS amount, COUNT(*)::bigint AS count
-         FROM payments WHERE status = 'SUCCESS'
+         FROM payments WHERE status = 'SUCCESS' AND payment_gateway IS DISTINCT FROM 'ADJUSTMENT'
          AND DATE(created_at) BETWEEN $1 AND $2
          GROUP BY payment_gateway
          ORDER BY amount DESC",

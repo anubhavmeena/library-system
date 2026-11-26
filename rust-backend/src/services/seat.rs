@@ -195,7 +195,7 @@ pub async fn book_seat(
         .await;
 
         let payment_amount = sqlx::query_scalar::<_, Option<rust_decimal::Decimal>>(
-            "SELECT amount FROM payments WHERE membership_id = $1 AND status = 'SUCCESS' LIMIT 1",
+            "SELECT amount FROM payments WHERE membership_id = $1 AND status = 'SUCCESS' AND payment_gateway IS DISTINCT FROM 'ADJUSTMENT' ORDER BY created_at LIMIT 1",
         )
         .bind(membership_id)
         .fetch_optional(&state2.db)

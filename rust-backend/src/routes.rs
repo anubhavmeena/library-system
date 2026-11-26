@@ -101,6 +101,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/admin/memberships/:id/seat",            patch(admin::change_membership_seat))
         .route("/api/admin/memberships/:id/swap-seat",       post(admin::swap_membership_seat))
         .route("/api/admin/memberships/:id/plan",            patch(admin::update_membership_plan))
+        .route("/api/admin/memberships/:id/change-plan",     post(admin::change_membership_plan))
+        .route("/api/admin/memberships/:id/change-plan/preview", post(admin::preview_plan_change))
         .route("/api/admin/memberships/:id/release",         patch(admin::release_seat))
         .route("/api/admin/memberships/:id/renew",           patch(admin::renew_seat))
         .route("/api/admin/memberships/:id/mark-pending",    patch(admin::mark_membership_pending))

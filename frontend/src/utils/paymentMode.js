@@ -11,6 +11,10 @@ export function paymentModeInfo(mode, t) {
     if (mode === 'UPI-QR') {
         return { emoji: '📱', label: t('adminStudents.upiQr'), className: 'bg-sky-500/20 text-sky-400 border-sky-500/30' }
     }
+    if (mode === 'ADJUSTMENT') {
+        // ₹0 row carrying the pending amount added by an admin plan upgrade
+        return { emoji: '🔄', label: t('adminStudents.planAdjustment'), className: 'bg-violet-500/20 text-violet-400 border-violet-500/30' }
+    }
     if (mode) {
         return { emoji: '💳', label: t('adminStudents.online'), className: 'bg-indigo-500/20 text-indigo-400 border-indigo-500/30' }
     }

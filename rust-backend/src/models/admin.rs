@@ -396,6 +396,49 @@ pub struct UpdatePlanRequest {
     pub end_date: Option<NaiveDate>,
 }
 
+/// Admin "Change Plan / Shift" (immediate). `shift` is required when the
+/// target plan is HALF_DAY (MORNING | EVENING) and ignored for FULL_DAY.
+/// `seat_number` is only needed when the student's current seat isn't free
+/// for the new shift — the preview's `current_seat_free` says so.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangePlanRequest {
+    pub plan_id: Uuid,
+    pub shift: Option<String>,
+    pub seat_number: Option<String>,
+}
+
+/// What a plan/shift change will do (preview) or did (apply).
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangePlanPreview {
+    pub membership_id: Uuid,
+    pub status: String,
+    pub old_plan_id: Uuid,
+    pub old_plan_name: String,
+    pub new_plan_id: Uuid,
+    pub new_plan_name: String,
+    pub old_shift: Option<String>,
+    pub new_shift: String,
+    pub current_seat: Option<String>,
+    /// Whether the current seat is free for `new_shift` over the new period
+    /// (always true when the student holds no seat).
+    pub current_seat_free: bool,
+    /// Seat the student will end up on (current seat, or the one requested).
+    pub new_seat: Option<String>,
+    pub old_end_date: NaiveDate,
+    pub new_end_date: NaiveDate,
+    pub extra_days: i64,
+    /// Added to the student's pending fees (upgrade on an ACTIVE membership).
+    pub extra_pending: Decimal,
+    /// GRACE only: dues recalculated at the new plan's price.
+    pub old_dues: Option<Decimal>,
+    pub new_dues: Option<Decimal>,
+    /// Seats free for `new_shift` over the new period — filled only when the
+    /// current seat isn't free.
+    pub free_seats: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AdminStudentsQuery {
     pub page: Option<i64>,

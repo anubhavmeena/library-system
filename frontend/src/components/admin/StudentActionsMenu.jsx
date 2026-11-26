@@ -64,6 +64,17 @@ export default function StudentActionsMenu({ student, onMutated, onDeleted }) {
     const [msgSending, setMsgSending] = useState(false)
 
     const [sendingReceipt, setSendingReceipt] = useState(false)
+
+    // Change Plan / Shift
+    const [changePlanOpen, setChangePlanOpen]     = useState(false)
+    const [cpPlans, setCpPlans]                   = useState([])
+    const [cpPlanId, setCpPlanId]                 = useState('')
+    const [cpShift, setCpShift]                   = useState('MORNING')
+    const [cpSeat, setCpSeat]                     = useState('')
+    const [cpPreview, setCpPreview]               = useState(null)
+    const [cpPreviewError, setCpPreviewError]     = useState(null)
+    const [cpPreviewLoading, setCpPreviewLoading] = useState(false)
+    const [cpSubmitting, setCpSubmitting]         = useState(false)
     const [sendingIdCard, setSendingIdCard]   = useState(false)
     const [sendingPoll, setSendingPoll]       = useState(false)
 
@@ -86,7 +97,8 @@ export default function StudentActionsMenu({ student, onMutated, onDeleted }) {
     const canClearFees = student.pendingAmount > 0
     const canChangeStatus = student.membershipId && student.membershipStatus === 'ACTIVE'
     const canSendRenewalPoll = student.membershipId && student.membershipStatus === 'ACTIVE'
-    const showSeatGroup = canRenew || canChangeSeat || canExchangeSeat || canReleaseSeat
+    const canChangePlan = student.membershipId && (student.membershipStatus === 'ACTIVE' || student.membershipStatus === 'GRACE')
+    const showSeatGroup = canRenew || canChangeSeat || canExchangeSeat || canReleaseSeat || canChangePlan
     const showBillingGroup = canClearDues || canClearFees
 
     const closeMenu = () => { setOpen(false); setSubmenu(null) }
@@ -178,6 +190,61 @@ export default function StudentActionsMenu({ student, onMutated, onDeleted }) {
             toast.error(t('adminStudents.toasts.seatChangeFailed'))
         } finally {
             setChangeSeatSubmitting(false)
+        }
+    }
+
+    const cpSelectedPlan = cpPlans.find(p => p.id === cpPlanId)
+    const cpNeedsShift = cpSelectedPlan && cpSelectedPlan.planType !== 'FULL_DAY'
+
+    const openChangePlan = async () => {
+        setChangePlanOpen(true)
+        setCpPreview(null)
+        setCpPreviewError(null)
+        setCpSeat('')
+        setCpShift(student.shift === 'EVENING' ? 'EVENING' : 'MORNING')
+        setCpPlanId('')
+        try {
+            const res = await api.get('/plans')
+            setCpPlans(res.data.data || [])
+        } catch {
+            toast.error('Failed to load plans')
+            setChangePlanOpen(false)
+        }
+    }
+
+    // Re-preview whenever the target plan/shift changes.
+    useEffect(() => {
+        if (!changePlanOpen || !cpPlanId) { setCpPreview(null); setCpPreviewError(null); return }
+        let cancelled = false
+        setCpPreviewLoading(true)
+        setCpPreviewError(null)
+        setCpSeat('')
+        api.post(`/admin/memberships/${student.membershipId}/change-plan/preview`, {
+            planId: cpPlanId,
+            shift: cpNeedsShift ? cpShift : null,
+        })
+            .then(res => { if (!cancelled) setCpPreview(res.data.data) })
+            .catch(e => { if (!cancelled) { setCpPreview(null); setCpPreviewError(e.response?.data?.message || 'Preview failed') } })
+            .finally(() => { if (!cancelled) setCpPreviewLoading(false) })
+        return () => { cancelled = true }
+    }, [changePlanOpen, cpPlanId, cpShift, cpNeedsShift, student.membershipId])
+
+    const handleChangePlan = async () => {
+        if (!cpPreview) return
+        setCpSubmitting(true)
+        try {
+            await api.post(`/admin/memberships/${student.membershipId}/change-plan`, {
+                planId: cpPlanId,
+                shift: cpNeedsShift ? cpShift : null,
+                seatNumber: cpPreview.currentSeatFree ? null : cpSeat,
+            })
+            toast.success(`Plan changed to ${cpPreview.newPlanName} — student notified`)
+            setChangePlanOpen(false)
+            onMutated()
+        } catch (e) {
+            toast.error(e.response?.data?.message || 'Failed to change plan')
+        } finally {
+            setCpSubmitting(false)
         }
     }
 
@@ -423,6 +490,13 @@ export default function StudentActionsMenu({ student, onMutated, onDeleted }) {
                                         onClick={() => { openChangeSeat(); closeMenu() }}
                                         className="w-full text-left text-xs px-3 py-2.5 text-indigo-400 hover:bg-primary-700/60 transition-colors">
                                         {t('adminStudents.changeSeat')}
+                                    </button>
+                                )}
+                                {canChangePlan && (
+                                    <button
+                                        onClick={() => { openChangePlan(); closeMenu() }}
+                                        className="w-full text-left text-xs px-3 py-2.5 text-violet-400 hover:bg-primary-700/60 transition-colors">
+                                        Change Plan / Shift
                                     </button>
                                 )}
                                 {canExchangeSeat && (
@@ -749,6 +823,99 @@ export default function StudentActionsMenu({ student, onMutated, onDeleted }) {
                     </div>
                 </div>
             )}
+            {changePlanOpen && (() => {
+                const SHIFT_LABEL = { MORNING: 'Morning', EVENING: 'Evening', FULL_DAY: 'Full Day' }
+                const fmt = (d) => d ? new Date(d + 'T00:00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '—'
+                const p = cpPreview
+                const extraPending = p ? Number(p.extraPending) : 0
+                const needsSeat = p && !p.currentSeatFree
+                const close = () => setChangePlanOpen(false)
+                return (
+                <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={close}>
+                    <div className="card p-6 max-w-md w-full max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+                        <h3 className="text-lg font-semibold text-white mb-1">Change Plan / Shift</h3>
+                        <p className="text-sm text-primary-400 mb-4">
+                            <span className="text-white">{student.name}</span> — currently {student.planName || '—'}
+                            {student.shift ? ` (${SHIFT_LABEL[student.shift] || student.shift})` : ''}, seat <span className="font-mono text-white">{student.seatNumber || '—'}</span>.
+                            Takes effect today.
+                        </p>
+
+                        <label className="label">New plan</label>
+                        <select value={cpPlanId} onChange={e => setCpPlanId(e.target.value)} className="input w-full text-sm mb-3">
+                            <option value="">Select a plan…</option>
+                            {cpPlans.map(pl => (
+                                <option key={pl.id} value={pl.id}>
+                                    {pl.name} — {formatCurrency(pl.price)} / {pl.durationDays} days{pl.id === student.membershipPlanId ? ' (current)' : ''}
+                                </option>
+                            ))}
+                        </select>
+
+                        {cpNeedsShift && (
+                            <div className="flex gap-2 mb-3">
+                                {['MORNING', 'EVENING'].map(sh => (
+                                    <button key={sh}
+                                        onClick={() => setCpShift(sh)}
+                                        className={`flex-1 text-sm px-3 py-2 rounded-lg border transition-all ${cpShift === sh ? 'bg-violet-500/20 border-violet-400/60 text-violet-300' : 'border-primary-700/40 text-primary-400 hover:text-white'}`}>
+                                        {SHIFT_LABEL[sh]}
+                                    </button>
+                                ))}
+                            </div>
+                        )}
+
+                        {cpPreviewLoading && <div className="shimmer h-24 rounded-xl mb-3" />}
+                        {cpPreviewError && !cpPreviewLoading && (
+                            <p className="text-sm text-red-400 mb-3">{cpPreviewError}</p>
+                        )}
+                        {p && !cpPreviewLoading && (
+                            <div className="rounded-lg border border-primary-700/40 bg-primary-900/40 p-3 text-sm mb-3 space-y-1">
+                                <div className="flex justify-between"><span className="text-primary-400">Plan</span><span className="text-white text-right">{p.oldPlanName} → {p.newPlanName}</span></div>
+                                <div className="flex justify-between"><span className="text-primary-400">Shift</span><span className="text-white">{SHIFT_LABEL[p.oldShift] || '—'} → {SHIFT_LABEL[p.newShift]}</span></div>
+                                {p.status === 'GRACE' ? (
+                                    <div className="flex justify-between"><span className="text-primary-400">Dues</span><span className="text-white">{formatCurrency(p.oldDues ?? 0)} → {formatCurrency(p.newDues ?? 0)}</span></div>
+                                ) : (
+                                    <div className="flex justify-between"><span className="text-primary-400">Valid till</span><span className="text-white">{fmt(p.oldEndDate)} → {fmt(p.newEndDate)}</span></div>
+                                )}
+                                {p.extraDays > 0 && (
+                                    <p className="text-emerald-400 text-xs pt-1">Remaining balance carried over: end date extended by {p.extraDays} day{p.extraDays === 1 ? '' : 's'}.</p>
+                                )}
+                                {extraPending > 0 && (
+                                    <p className="text-amber-400 text-xs pt-1">{formatCurrency(extraPending)} will be added to pending fees for the upgrade.</p>
+                                )}
+                                {p.status === 'GRACE' && (
+                                    <p className="text-primary-400 text-xs pt-1">Grace dues are recalculated at the new plan's price.</p>
+                                )}
+                            </div>
+                        )}
+
+                        {needsSeat && !cpPreviewLoading && (
+                            <>
+                                <p className="text-xs text-amber-400 mb-2">
+                                    Seat {p.currentSeat} is taken for the {SHIFT_LABEL[p.newShift]} shift — pick another seat free through {fmt(p.newEndDate)}.
+                                </p>
+                                <label className="label">New seat</label>
+                                <select value={cpSeat} onChange={e => setCpSeat(e.target.value)} className="input w-full text-sm mb-3">
+                                    <option value="">Select a seat…</option>
+                                    {p.freeSeats.map(sn => <option key={sn} value={sn}>{sn}</option>)}
+                                </select>
+                                {p.freeSeats.length === 0 && <p className="text-xs text-red-400 mb-3">No seat is free for this shift over the period.</p>}
+                            </>
+                        )}
+
+                        <p className="text-xs text-primary-500 mb-4">The student will get a WhatsApp/email about the change and a fresh ID card.</p>
+
+                        <div className="flex gap-3 justify-end">
+                            <button onClick={close} className="btn-outline text-sm px-4 py-2">Cancel</button>
+                            <button
+                                disabled={!p || cpPreviewLoading || cpSubmitting || (needsSeat && !cpSeat)}
+                                onClick={handleChangePlan}
+                                className="text-sm px-4 py-2 rounded-lg text-white bg-violet-600 hover:bg-violet-700 disabled:opacity-40 transition-colors">
+                                {cpSubmitting ? 'Saving…' : 'Change Plan'}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                )
+            })()}
             {changeStatusOpen && (
                 <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={closeChangeStatus}>
                     <div className="card p-6 max-w-sm w-full" onClick={e => e.stopPropagation()}>

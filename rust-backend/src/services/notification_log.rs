@@ -26,6 +26,7 @@ pub const GRACE_DUES_CLEARED: &str = "GRACE_DUES_CLEARED";
 pub const MEMBERSHIP_GRACE: &str = "MEMBERSHIP_GRACE";
 pub const SEAT_RELEASED: &str = "SEAT_RELEASED";
 pub const PAYMENT_CLAIM: &str = "PAYMENT_CLAIM";
+pub const PLAN_CHANGED: &str = "PLAN_CHANGED";
 
 /// Who a notification was for and why. `sent_by: None` means the system sent
 /// it on its own (AUTO); `Some(admin name)` means an admin explicitly
