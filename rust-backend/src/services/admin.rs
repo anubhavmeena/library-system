@@ -356,6 +356,14 @@ pub async fn update_student(
     user_id: Uuid,
     req: &AdminUpdateStudentRequest,
 ) -> crate::error::Result<StudentListItem> {
+    // The edit form always resends the join date, so only an actual change
+    // may touch membership dates.
+    let old_joined: Option<NaiveDate> = sqlx::query_scalar("SELECT created_at::date FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await?
+        .flatten();
+
     sqlx::query(
         "UPDATE users SET
             name          = COALESCE($2, name),
@@ -380,11 +388,17 @@ pub async fn update_student(
     .await
     .map_err(AppError::Database)?;
 
-    // Shifting the join date should shift an in-progress membership's dates
-    // to match, so the student's remaining term stays consistent.
-    if let Some(new_start) = req.joined_at {
-        if let Some((mem_id, plan_id)) = sqlx::query_as::<_, (Uuid, Uuid)>(
-            "SELECT id, plan_id FROM memberships
+    // Shifting the join date shifts an in-progress membership's dates by the
+    // same number of days. Shift, never recompute from the plan length: a
+    // membership renewed in place (clear dues, cash renewal) keeps its
+    // original start_date, so recomputing would drop every renewed month.
+    let shift_days = match (req.joined_at, old_joined) {
+        (Some(new), Some(old)) if new != old => (new - old).num_days() as i32,
+        _ => 0,
+    };
+    if shift_days != 0 {
+        if let Some((mem_id, shift, old_start, old_end)) = sqlx::query_as::<_, (Uuid, Option<String>, NaiveDate, NaiveDate)>(
+            "SELECT id, shift, start_date, end_date FROM memberships
              WHERE user_id = $1 AND status = 'ACTIVE' AND end_date >= CURRENT_DATE
              ORDER BY created_at DESC LIMIT 1",
         )
@@ -392,24 +406,26 @@ pub async fn update_student(
         .fetch_optional(&state.db)
         .await?
         {
-            let duration_days: i32 = sqlx::query_scalar("SELECT duration_days FROM membership_plans WHERE id = $1")
-                .bind(plan_id)
-                .fetch_one(&state.db)
+            let mut tx = state.db.begin().await?;
+            sqlx::query("UPDATE memberships SET start_date = start_date + $2, end_date = end_date + $2 WHERE id = $1")
+                .bind(mem_id)
+                .bind(shift_days)
+                .execute(&mut *tx)
                 .await?;
-            let new_end = crate::services::membership::plan_end_date(new_start, duration_days);
+            sqlx::query("UPDATE seat_bookings SET booking_date = booking_date + $2, end_date = end_date + $2 WHERE membership_id = $1 AND status = 'ACTIVE'")
+                .bind(mem_id)
+                .bind(shift_days)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
 
-            sqlx::query("UPDATE memberships SET start_date = $2, end_date = $3 WHERE id = $1")
-                .bind(mem_id)
-                .bind(new_start)
-                .bind(new_end)
-                .execute(&state.db)
-                .await?;
-            sqlx::query("UPDATE seat_bookings SET booking_date = $2, end_date = $3 WHERE membership_id = $1 AND status = 'ACTIVE'")
-                .bind(mem_id)
-                .bind(new_start)
-                .bind(new_end)
-                .execute(&state.db)
-                .await?;
+            // ACTIVE, so the end is a real date, never the GRACE sentinel.
+            if let Some(shift) = shift.as_deref() {
+                let d = chrono::Duration::days(shift_days as i64);
+                let from = old_start.min(old_start + d);
+                let to = old_end.max(old_end + d);
+                crate::services::seat::invalidate_seat_cache(state, shift, from, to).await;
+            }
         }
     }
 

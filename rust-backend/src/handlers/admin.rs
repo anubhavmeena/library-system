@@ -1984,6 +1984,52 @@ mod integration_tests {
             .bind(membership_id).fetch_all(&state.db).await.unwrap()
     }
 
+    /// Regression: the Edit Student form always resends the join date. An
+    /// unchanged join date must not touch the membership, and a changed one
+    /// must shift it by the difference, never rebuild it from the plan length
+    /// (which used to drop every month renewed in place).
+    #[tokio::test]
+    #[ignore]
+    async fn edit_student_join_date_keeps_renewed_end_date() {
+        let state = test_state().await;
+        let router = test_router(state.clone());
+        let admin = admin_token(&state).await;
+        let (full_id, full_price, _) = plan_by_name(&state, "Full Day").await;
+        let (user_id, _t) = create_test_user(&state, "STUDENT", "Edit Join Date Renewed").await;
+        let today = chrono::Local::now().date_naive();
+        let start = today - Duration::days(5);
+        let seat = free_seat_on(&state, "FULL_DAY", start).await;
+        let (mid, first_end) = cash_membership(&router, &admin, user_id, full_id, full_price, "FULL_DAY", &seat, start).await;
+
+        // Simulate two in-place renewals (what clear_dues does each month).
+        let renewed_end = first_end + Duration::days(61);
+        sqlx::query("UPDATE memberships SET end_date = $2 WHERE id = $1::uuid").bind(&mid).bind(renewed_end).execute(&state.db).await.unwrap();
+        sqlx::query("UPDATE seat_bookings SET end_date = $2 WHERE membership_id = $1::uuid AND status = 'ACTIVE'").bind(&mid).bind(renewed_end).execute(&state.db).await.unwrap();
+        sqlx::query("UPDATE users SET created_at = $2 WHERE id = $1").bind(user_id).bind(start.and_hms_opt(0, 0, 0)).execute(&state.db).await.unwrap();
+
+        const DATES: &str = "SELECT start_date, end_date FROM memberships WHERE id = $1::uuid";
+
+        // Unchanged join date (the form resends it) → nothing moves.
+        let resp = router.clone().oneshot(json_request(
+            "PATCH", &format!("/api/admin/students/{user_id}"), Some(&admin),
+            json!({ "name": "Edit Join Date Renewed", "joinedAt": start }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(sqlx::query_as::<_, (chrono::NaiveDate, chrono::NaiveDate)>(DATES).bind(&mid).fetch_one(&state.db).await.unwrap(), (start, renewed_end));
+        assert_eq!(active_bookings(&state, &mid).await, vec![("FULL_DAY".to_string(), start, renewed_end)]);
+
+        // Join date moved 2 days later → whole term shifts by 2, renewals kept.
+        let new_start = start + Duration::days(2);
+        let resp = router.clone().oneshot(json_request(
+            "PATCH", &format!("/api/admin/students/{user_id}"), Some(&admin),
+            json!({ "joinedAt": new_start }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let shifted_end = renewed_end + Duration::days(2);
+        assert_eq!(sqlx::query_as::<_, (chrono::NaiveDate, chrono::NaiveDate)>(DATES).bind(&mid).fetch_one(&state.db).await.unwrap(), (new_start, shifted_end));
+        assert_eq!(active_bookings(&state, &mid).await, vec![("FULL_DAY".to_string(), new_start, shifted_end)]);
+    }
+
     #[tokio::test]
     #[ignore]
     async fn change_plan_downgrade_full_to_morning_extends_and_frees_evening() {
