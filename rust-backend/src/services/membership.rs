@@ -726,8 +726,14 @@ pub async fn verify_and_pay_dues(
         .await?;
 
     let dues_paid = membership.checkout_amount.unwrap_or(membership.dues_amount.unwrap_or_default());
-    // The new term starts the day after the stale end_date.
-    let new_end_date = plan_end_date(membership.end_date + chrono::Duration::days(1), plan.duration_days);
+    // The new term starts the day after the stale end_date and covers every
+    // term the accrued dues paid for, so an overdue-by-months student isn't
+    // re-graced by the next sweep for a period they've already paid.
+    let dues_terms: i32 = sqlx::query_scalar("SELECT dues_terms FROM memberships WHERE id = $1")
+        .bind(membership_id)
+        .fetch_one(&state.db)
+        .await?;
+    let new_end_date = plan_terms_end(membership.end_date + chrono::Duration::days(1), plan.duration_days, dues_terms);
 
     let payment_rec = sqlx::query_as::<_, Payment>(
         "INSERT INTO payments (membership_id, user_id, amount, payment_gateway, gateway_order_id, gateway_payment_id, invoice_id, status, period_start, period_end)
@@ -746,7 +752,7 @@ pub async fn verify_and_pay_dues(
     .await?;
 
     let updated = sqlx::query_as::<_, Membership>(
-        "UPDATE memberships SET status = 'ACTIVE', dues_amount = 0, end_date = $2 WHERE id = $1 RETURNING *",
+        "UPDATE memberships SET status = 'ACTIVE', dues_amount = 0, dues_terms = 0, end_date = $2 WHERE id = $1 RETURNING *",
     )
     .bind(membership_id)
     .bind(new_end_date)
@@ -1028,6 +1034,31 @@ pub fn plan_end_date(start: NaiveDate, duration_days: i32) -> NaiveDate {
     }
 }
 
+/// Last day of `terms` back-to-back plan terms starting on `start`, each
+/// term beginning the day after the previous one ends (so month-end clamping
+/// matches what consecutive single-term renewals would have produced).
+pub fn plan_terms_end(start: NaiveDate, duration_days: i32, terms: i32) -> NaiveDate {
+    let mut end = plan_end_date(start, duration_days);
+    for _ in 1..terms.max(1) {
+        end = plan_end_date(end + chrono::Duration::days(1), duration_days);
+    }
+    end
+}
+
+/// How many plan terms a GRACE membership whose paid term ended on
+/// `end_date` owes as of `today`: the term starting the day after `end_date`,
+/// plus one more for every later term that has already begun. Ended
+/// yesterday → 1; 41 days overdue on a monthly plan → 2.
+pub fn grace_terms_due(end_date: NaiveDate, duration_days: i32, today: NaiveDate) -> i32 {
+    let mut terms = 1;
+    let mut term_end = plan_end_date(end_date + chrono::Duration::days(1), duration_days);
+    while term_end < today {
+        terms += 1;
+        term_end = plan_end_date(term_end + chrono::Duration::days(1), duration_days);
+    }
+    terms
+}
+
 /// Resolves the start date/status for a new order, and — when this is a queued
 /// renewal (an ACTIVE membership not yet past its end date exists) — the
 /// seat/shift to inherit from that membership, ignoring whatever the request
@@ -1115,6 +1146,38 @@ mod tests {
     fn convenience_fee_rounds_up_above_midpoint() {
         // 33 * 1.025 = 33.825 -> rounds to 34
         assert_eq!(with_convenience_fee(Decimal::from(33)), Decimal::from(34));
+    }
+
+    fn ymd(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn grace_terms_due_counts_started_terms() {
+        // Paid through Oct 31; the first unpaid month is Nov 1–30.
+        let end = ymd(2026, 10, 31);
+        assert_eq!(grace_terms_due(end, 30, ymd(2026, 11, 1)), 1);
+        assert_eq!(grace_terms_due(end, 30, ymd(2026, 11, 30)), 1);
+        assert_eq!(grace_terms_due(end, 30, ymd(2026, 12, 1)), 2);
+        // 41 days overdue → second month has begun.
+        assert_eq!(grace_terms_due(end, 30, end + chrono::Duration::days(41)), 2);
+        assert_eq!(grace_terms_due(end, 30, ymd(2027, 1, 1)), 3);
+        // 90-day plan: one term covers Nov–Jan.
+        assert_eq!(grace_terms_due(end, 90, ymd(2027, 1, 31)), 1);
+        assert_eq!(grace_terms_due(end, 90, ymd(2027, 2, 1)), 2);
+    }
+
+    #[test]
+    fn plan_terms_end_chains_terms() {
+        assert_eq!(plan_terms_end(ymd(2026, 11, 1), 30, 1), ymd(2026, 11, 30));
+        assert_eq!(plan_terms_end(ymd(2026, 11, 1), 30, 2), ymd(2026, 12, 31));
+        // Jan 31 → Feb 28, then Mar 1 → Mar 31 (not Mar 30).
+        assert_eq!(plan_terms_end(ymd(2027, 1, 31), 30, 2), ymd(2027, 3, 31));
+        // Clearing n owed terms lands past the day grace_terms_due counted to.
+        let end = ymd(2026, 10, 31);
+        let today = end + chrono::Duration::days(41);
+        let n = grace_terms_due(end, 30, today);
+        assert!(plan_terms_end(end + chrono::Duration::days(1), 30, n) >= today);
     }
 
     #[test]

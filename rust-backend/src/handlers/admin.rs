@@ -1677,6 +1677,82 @@ mod integration_tests {
 
     #[tokio::test]
     #[ignore]
+    async fn grace_dues_accrue_per_missed_term_and_clearing_pays_through_current_term() {
+        let state = test_state().await;
+        let router = test_router(state.clone());
+        let admin = admin_token(&state).await;
+        let (plan_id, price, days) = plan_by_name(&state, "Half Day").await;
+        assert_eq!(days, 30, "test assumes a monthly plan");
+        let today = chrono::Local::now().date_naive();
+
+        // Paid term ended 41 days ago → the second unpaid month has started.
+        let paid_end = today - Duration::days(41);
+        let start = paid_end - Duration::days(29);
+        let seat = free_seat_for_range(&state, "MORNING", start, today + Duration::days(60)).await;
+        let (user, _t) = create_test_user(&state, "STUDENT", "Accrual Overdue").await;
+        let resp = router.clone().oneshot(json_request(
+            "POST", "/api/admin/memberships/cash", Some(&admin),
+            json!({ "studentId": user, "planId": plan_id, "shift": "MORNING", "seatNumber": seat, "startDate": start, "paidAmount": price, "pendingAmount": "0", "paymentMode": "CASH" }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let membership_id = body_json(resp).await["data"]["membership_id"].as_str().unwrap().to_string();
+        sqlx::query("UPDATE memberships SET end_date = $2 WHERE id = $1::uuid")
+            .bind(&membership_id).bind(paid_end).execute(&state.db).await.unwrap();
+
+        let expected_terms = crate::services::membership::grace_terms_due(paid_end, days, today);
+        assert_eq!(expected_terms, 2);
+
+        // Sweep graces it and bills both missed months; re-running adds nothing.
+        for _ in 0..2 {
+            let resp = router.clone().oneshot(json_request(
+                "POST", "/api/admin/memberships/run-expiry-check", Some(&admin), json!({}),
+            )).await.unwrap();
+            assert_eq!(resp.status(), 200);
+            let (status, dues, terms): (String, rust_decimal::Decimal, i32) =
+                sqlx::query_as("SELECT status, dues_amount, dues_terms FROM memberships WHERE id = $1::uuid")
+                    .bind(&membership_id).fetch_one(&state.db).await.unwrap();
+            assert_eq!(status, "GRACE");
+            assert_eq!(terms, 2);
+            assert_eq!(dues, price * rust_decimal::Decimal::from(2), "41 days overdue on a monthly plan owes two months");
+        }
+
+        // An admin discount on the dues is kept when nothing new accrues.
+        let discounted = price * rust_decimal::Decimal::from(2) - rust_decimal::Decimal::from(100);
+        sqlx::query("UPDATE memberships SET dues_amount = $2 WHERE id = $1::uuid")
+            .bind(&membership_id).bind(discounted).execute(&state.db).await.unwrap();
+        router.clone().oneshot(json_request(
+            "POST", "/api/admin/memberships/run-expiry-check", Some(&admin), json!({}),
+        )).await.unwrap();
+        let dues: rust_decimal::Decimal = sqlx::query_scalar("SELECT dues_amount FROM memberships WHERE id = $1::uuid")
+            .bind(&membership_id).fetch_one(&state.db).await.unwrap();
+        assert_eq!(dues, discounted);
+
+        // Full clear extends by both months — paid through the current one.
+        let resp = router.clone().oneshot(json_request(
+            "PATCH", &format!("/api/admin/memberships/{membership_id}/clear-dues"), Some(&admin),
+            json!({ "amountCleared": discounted.to_string(), "paymentMode": "CASH" }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let (status, dues, terms, end): (String, rust_decimal::Decimal, i32, chrono::NaiveDate) =
+            sqlx::query_as("SELECT status, dues_amount, dues_terms, end_date FROM memberships WHERE id = $1::uuid")
+                .bind(&membership_id).fetch_one(&state.db).await.unwrap();
+        assert_eq!(status, "ACTIVE");
+        assert_eq!(dues, rust_decimal::Decimal::ZERO);
+        assert_eq!(terms, 0);
+        assert_eq!(end, crate::services::membership::plan_terms_end(paid_end + Duration::days(1), days, 2));
+        assert!(end >= today, "cleared membership must not be re-graced by the next sweep");
+
+        // ...and the next sweep leaves it ACTIVE.
+        router.clone().oneshot(json_request(
+            "POST", "/api/admin/memberships/run-expiry-check", Some(&admin), json!({}),
+        )).await.unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM memberships WHERE id = $1::uuid")
+            .bind(&membership_id).fetch_one(&state.db).await.unwrap();
+        assert_eq!(status, "ACTIVE");
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn clear_pending_fees_admin() {
         let state = test_state().await;
         let router = test_router(state.clone());

@@ -431,7 +431,7 @@ pub struct ChangePlanPreview {
     pub extra_days: i64,
     /// Added to the student's pending fees (upgrade on an ACTIVE membership).
     pub extra_pending: Decimal,
-    /// GRACE only: dues recalculated at the new plan's price.
+    /// GRACE only: dues recalculated at the new plan's price, once per missed term.
     pub old_dues: Option<Decimal>,
     pub new_dues: Option<Decimal>,
     /// Seats free for `new_shift` over the new period — filled only when the

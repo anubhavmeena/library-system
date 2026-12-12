@@ -2899,7 +2899,9 @@ async fn build_plan_change(
     let is_grace = membership.status == "GRACE";
 
     let (new_end, extra_days, extra_pending, old_dues, new_dues) = if is_grace {
-        (membership.end_date, 0, Decimal::ZERO, membership.dues_amount, Some(new_plan.price))
+        // Every term missed so far, re-billed at the new plan's price/term.
+        let terms = crate::services::membership::grace_terms_due(membership.end_date, new_plan.duration_days, today);
+        (membership.end_date, 0, Decimal::ZERO, membership.dues_amount, Some(new_plan.price * Decimal::from(terms)))
     } else {
         let (e, d, p) = plan_change_maths(
             effective_from, membership.end_date,
@@ -3116,7 +3118,8 @@ pub async fn change_membership_plan(
     sqlx::query(
         "UPDATE memberships
             SET plan_id = $2, shift = $3, seat_id = $4, seat_number = $5, end_date = $6,
-                dues_amount = COALESCE($7, dues_amount)
+                dues_amount = COALESCE($7, dues_amount),
+                dues_terms = COALESCE($8, dues_terms)
           WHERE id = $1",
     )
     .bind(membership.id)
@@ -3126,6 +3129,11 @@ pub async fn change_membership_plan(
     .bind(&seat_number)
     .bind(preview.new_end_date)
     .bind(preview.new_dues)
+    .bind(preview.new_dues.map(|_| {
+        crate::services::membership::grace_terms_due(
+            preview.old_end_date, new_plan.duration_days, chrono::Local::now().date_naive(),
+        )
+    }))
     .execute(&mut *tx)
     .await?;
 
@@ -3536,7 +3544,7 @@ pub async fn mark_membership_grace(state: &Arc<AppState>, membership_id: Uuid) -
     let today = chrono::Local::now().date_naive();
 
     sqlx::query(
-        "UPDATE memberships SET status = 'GRACE', end_date = $2, dues_amount = $3 WHERE id = $1",
+        "UPDATE memberships SET status = 'GRACE', end_date = $2, dues_amount = $3, dues_terms = 1 WHERE id = $1",
     )
     .bind(membership_id)
     .bind(today)
@@ -3562,10 +3570,10 @@ pub async fn mark_membership_grace(state: &Arc<AppState>, membership_id: Uuid) -
     Ok(())
 }
 
-/// Admin dues clearance — full or partial. Extends `end_date` by +1 month
-/// from the membership's existing (stale) end_date, not from today, so an
-/// overdue-by-more-than-a-month clearance can land in the past; this is a
-/// deliberate product decision carried over from the Java backend.
+/// Admin dues clearance — full or partial. Extends `end_date` from the
+/// membership's existing (stale) end_date, not from today, by one plan term
+/// per term the dues billed for (`dues_terms`, accrued by the nightly sweep),
+/// so the student ends up paid through the current term.
 pub async fn clear_dues(
     state: &Arc<AppState>,
     membership_id: Uuid,
@@ -3588,7 +3596,19 @@ pub async fn clear_dues(
     let (mode_db, mode_label) = resolve_admin_payment_mode(payment_mode)?;
 
     let remainder = dues - amount_cleared;
-    let new_end = crate::services::membership::calendar_months_end(membership.end_date + chrono::Duration::days(1), 1);
+    let plan = sqlx::query_as::<_, MembershipPlan>("SELECT * FROM membership_plans WHERE id = $1")
+        .bind(membership.plan_id)
+        .fetch_one(&state.db)
+        .await?;
+    // Covers every term the accrued dues billed for (one plan term each), so
+    // a student overdue by months doesn't land back in GRACE on the next sweep.
+    let dues_terms: i32 = sqlx::query_scalar("SELECT dues_terms FROM memberships WHERE id = $1")
+        .bind(membership_id)
+        .fetch_one(&state.db)
+        .await?;
+    let new_end = crate::services::membership::plan_terms_end(
+        membership.end_date + chrono::Duration::days(1), plan.duration_days, dues_terms,
+    );
 
     check_no_seat_conflict_on_extension(state, &membership, new_end).await?;
 
@@ -3609,7 +3629,7 @@ pub async fn clear_dues(
     .await?;
 
     let updated = sqlx::query_as::<_, Membership>(
-        "UPDATE memberships SET status = 'ACTIVE', dues_amount = 0, end_date = $2 WHERE id = $1 RETURNING *",
+        "UPDATE memberships SET status = 'ACTIVE', dues_amount = 0, dues_terms = 0, end_date = $2 WHERE id = $1 RETURNING *",
     )
     .bind(membership_id)
     .bind(new_end)
@@ -3625,11 +3645,6 @@ pub async fn clear_dues(
     if let Some(ref shift) = updated.shift {
         crate::services::seat::invalidate_seat_cache(state, shift, membership.end_date, new_end).await;
     }
-
-    let plan = sqlx::query_as::<_, MembershipPlan>("SELECT * FROM membership_plans WHERE id = $1")
-        .bind(updated.plan_id)
-        .fetch_one(&state.db)
-        .await?;
     let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
         .bind(membership.user_id)
         .fetch_one(&state.db)
@@ -3987,6 +4002,58 @@ pub async fn run_expiry_check(state: &Arc<AppState>) -> crate::error::Result<i64
 /// the linked seat booking is held indefinitely (far-future sentinel) until
 /// an admin releases the seat or the student/admin clears the dues.
 pub async fn mark_expired_and_start_grace(state: &Arc<AppState>) -> crate::error::Result<i64> {
+    let graced = start_grace_for_overdue(state).await?;
+    let accrued = accrue_grace_dues(state).await?;
+    if accrued > 0 {
+        tracing::info!("grace_accrual: added missed-term dues to {accrued} GRACE membership(s)");
+    }
+    Ok(graced)
+}
+
+/// Adds one plan price to `dues_amount` for every plan term a GRACE
+/// membership has entered since its dues were last billed (`dues_terms`).
+/// Only ever adds — an admin's manual edit of `dues_amount` is kept, and
+/// rows created before `dues_terms` existed (0) count as one term billed.
+pub async fn accrue_grace_dues(state: &Arc<AppState>) -> crate::error::Result<i64> {
+    let today = chrono::Local::now().date_naive();
+    let rows = sqlx::query_as::<_, (Uuid, NaiveDate, i32, i32, Decimal)>(
+        "SELECT m.id, m.end_date, m.dues_terms, p.duration_days, p.price
+         FROM memberships m
+         JOIN membership_plans p ON p.id = m.plan_id
+         WHERE m.status = 'GRACE'",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut accrued = 0i64;
+    for (mem_id, end_date, billed, duration_days, price) in rows {
+        let billed = billed.max(1);
+        let due = crate::services::membership::grace_terms_due(end_date, duration_days, today);
+        if due <= billed {
+            continue;
+        }
+        let added = price * Decimal::from(due - billed);
+        // Guarded on the read values so a concurrent clear/edit wins.
+        let res = sqlx::query(
+            "UPDATE memberships
+                SET dues_amount = COALESCE(dues_amount, 0) + $2, dues_terms = $3
+              WHERE id = $1 AND status = 'GRACE' AND GREATEST(dues_terms, 1) = $4",
+        )
+        .bind(mem_id)
+        .bind(added)
+        .bind(due)
+        .bind(billed)
+        .execute(&state.db)
+        .await?;
+        if res.rows_affected() > 0 {
+            accrued += 1;
+            tracing::info!("Membership {mem_id}: {} missed term(s) added to GRACE dues (+Rs.{added})", due - billed);
+        }
+    }
+    Ok(accrued)
+}
+
+async fn start_grace_for_overdue(state: &Arc<AppState>) -> crate::error::Result<i64> {
     let today = chrono::Local::now().date_naive();
     let far_future = NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid sentinel date");
 
@@ -4078,7 +4145,7 @@ pub async fn mark_expired_and_start_grace(state: &Arc<AppState>) -> crate::error
             .fetch_one(&state.db)
             .await?;
 
-        sqlx::query("UPDATE memberships SET status = 'GRACE', dues_amount = $2 WHERE id = $1")
+        sqlx::query("UPDATE memberships SET status = 'GRACE', dues_amount = $2, dues_terms = 1 WHERE id = $1")
             .bind(mem_id)
             .bind(plan.price)
             .execute(&state.db)
