@@ -2106,6 +2106,92 @@ mod integration_tests {
         assert_eq!(active_bookings(&state, &mid).await, vec![("FULL_DAY".to_string(), new_start, shifted_end)]);
     }
 
+    async fn edit_join_date(router: &axum::Router, admin: &str, user_id: uuid::Uuid, joined: chrono::NaiveDate) {
+        let resp = router.clone().oneshot(json_request(
+            "PATCH", &format!("/api/admin/students/{user_id}"), Some(admin), json!({ "joinedAt": joined }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    async fn membership_dates(state: &crate::app_state::AppState, membership_id: &str) -> (chrono::NaiveDate, chrono::NaiveDate) {
+        sqlx::query_as("SELECT start_date, end_date FROM memberships WHERE id = $1::uuid")
+            .bind(membership_id).fetch_one(&state.db).await.unwrap()
+    }
+
+    async fn joined_on(state: &crate::app_state::AppState, user_id: uuid::Uuid) -> chrono::NaiveDate {
+        sqlx::query_scalar("SELECT created_at::date FROM users WHERE id = $1")
+            .bind(user_id).fetch_one(&state.db).await.unwrap()
+    }
+
+    /// Regression: a student renewed by clearing grace dues had their join
+    /// date edited to today right after, which pushed the paid-up end date
+    /// out by the whole gap (99 free days). After a renewal the join date is
+    /// profile-only, whichever way it moves.
+    #[tokio::test]
+    #[ignore]
+    async fn edit_join_date_after_renewal_leaves_paid_dates_alone() {
+        let state = test_state().await;
+        let router = test_router(state.clone());
+        let admin = admin_token(&state).await;
+        let (full_id, full_price, _) = plan_by_name(&state, "Full Day").await;
+        let (user_id, _t) = create_test_user(&state, "STUDENT", "Join Date After Renewal").await;
+        let today = chrono::Local::now().date_naive();
+        let start = today - Duration::days(20);
+        let seat = free_seat_on(&state, "FULL_DAY", start).await;
+        let (mid, _) = cash_membership(&router, &admin, user_id, full_id, full_price, "FULL_DAY", &seat, start).await;
+        sqlx::query("UPDATE users SET created_at = $2 WHERE id = $1").bind(user_id).bind(start.and_hms_opt(0, 0, 0)).execute(&state.db).await.unwrap();
+
+        // Term lapsed yesterday into GRACE, then renewed through the real endpoint.
+        sqlx::query("UPDATE memberships SET status = 'GRACE', end_date = $2, dues_amount = $3, dues_terms = 1 WHERE id = $1::uuid")
+            .bind(&mid).bind(today - Duration::days(1)).bind(full_price).execute(&state.db).await.unwrap();
+        let resp = router.clone().oneshot(json_request(
+            "PATCH", &format!("/api/admin/memberships/{mid}/clear-dues"), Some(&admin),
+            json!({ "amountCleared": full_price.to_string(), "paymentMode": "CASH" }),
+        )).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let renewed = membership_dates(&state, &mid).await;
+        assert_eq!(renewed.0, start);
+        assert!(renewed.1 > today);
+
+        // Later, then earlier than the original join date.
+        for joined in [today, start - Duration::days(30)] {
+            edit_join_date(&router, &admin, user_id, joined).await;
+            assert_eq!(joined_on(&state, user_id).await, joined, "profile join date must still update");
+            assert_eq!(membership_dates(&state, &mid).await, renewed);
+            assert_eq!(active_bookings(&state, &mid).await, vec![("FULL_DAY".to_string(), renewed.0, renewed.1)]);
+        }
+    }
+
+    /// Only successful payments make a renewal: an abandoned or failed
+    /// checkout must not stop a first-term join date correction, in either
+    /// direction, from moving the membership and seat booking.
+    #[tokio::test]
+    #[ignore]
+    async fn edit_join_date_in_first_term_shifts_despite_unsuccessful_payments() {
+        let state = test_state().await;
+        let router = test_router(state.clone());
+        let admin = admin_token(&state).await;
+        let (full_id, full_price, _) = plan_by_name(&state, "Full Day").await;
+        let (user_id, _t) = create_test_user(&state, "STUDENT", "Join Date First Term").await;
+        let today = chrono::Local::now().date_naive();
+        let start = today - Duration::days(5);
+        let seat = free_seat_on(&state, "FULL_DAY", start - Duration::days(3)).await;
+        let (mid, end) = cash_membership(&router, &admin, user_id, full_id, full_price, "FULL_DAY", &seat, start).await;
+        sqlx::query("UPDATE users SET created_at = $2 WHERE id = $1").bind(user_id).bind(start.and_hms_opt(0, 0, 0)).execute(&state.db).await.unwrap();
+        for status in ["PENDING", "FAILED"] {
+            sqlx::query("INSERT INTO payments (membership_id, user_id, amount, status) VALUES ($1::uuid, $2, $3, $4)")
+                .bind(&mid).bind(user_id).bind(full_price).bind(status).execute(&state.db).await.unwrap();
+        }
+
+        for offset in [2, -3] {
+            let d = Duration::days(offset);
+            edit_join_date(&router, &admin, user_id, start + d).await;
+            assert_eq!(joined_on(&state, user_id).await, start + d);
+            assert_eq!(membership_dates(&state, &mid).await, (start + d, end + d));
+            assert_eq!(active_bookings(&state, &mid).await, vec![("FULL_DAY".to_string(), start + d, end + d)]);
+        }
+    }
+
     #[tokio::test]
     #[ignore]
     async fn change_plan_downgrade_full_to_morning_extends_and_frees_evening() {

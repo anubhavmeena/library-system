@@ -392,6 +392,9 @@ pub async fn update_student(
     // same number of days. Shift, never recompute from the plan length: a
     // membership renewed in place (clear dues, cash renewal) keeps its
     // original start_date, so recomputing would drop every renewed month.
+    // Once a membership has been renewed (more than one successful payment),
+    // its dates are backed by paid periods, so the join date is profile-only:
+    // shifting would hand out or take away paid days.
     let shift_days = match (req.joined_at, old_joined) {
         (Some(new), Some(old)) if new != old => (new - old).num_days() as i32,
         _ => 0,
@@ -406,6 +409,16 @@ pub async fn update_student(
         .fetch_optional(&state.db)
         .await?
         {
+            let paid_terms: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM payments WHERE membership_id = $1 AND status = 'SUCCESS'",
+            )
+            .bind(mem_id)
+            .fetch_one(&state.db)
+            .await?;
+            if paid_terms > 1 {
+                return get_student(state, user_id).await;
+            }
+
             let mut tx = state.db.begin().await?;
             sqlx::query("UPDATE memberships SET start_date = start_date + $2, end_date = end_date + $2 WHERE id = $1")
                 .bind(mem_id)
